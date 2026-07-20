@@ -4,10 +4,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+	apihandlers "github.com/router-for-me/CLIProxyAPI/v7/sdk/api/handlers"
 	"github.com/tidwall/gjson"
 )
 
@@ -72,6 +74,35 @@ func TestWriteClaudeErrorResponseUsesClaudeEnvelope(t *testing.T) {
 	}
 	if got := gjson.GetBytes(body, "error.message").String(); got != "Your input exceeds the context window of this model. Please adjust your input and try again." {
 		t.Fatalf("error.message = %q; body=%s", got, body)
+	}
+}
+
+func TestForwardClaudeStreamKeepsCommittedStatusOnTerminalError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	handler := &ClaudeCodeAPIHandler{BaseAPIHandler: &apihandlers.BaseAPIHandler{}}
+
+	c.Status(http.StatusOK)
+	_, _ = c.Writer.Write([]byte("event: message\ndata: {}\n\n"))
+	data := make(chan []byte)
+	close(data)
+	errs := make(chan *interfaces.ErrorMessage, 1)
+	errs <- &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      errors.New(`{"error":{"message":"late failure","type":"invalid_request_error"}}`),
+	}
+	close(errs)
+
+	handler.forwardClaudeStream(c, recorder, func(error) {}, data, errs)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want committed %d", recorder.Code, http.StatusOK)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "event: error\n") || !strings.Contains(body, `"message":"late failure"`) {
+		t.Fatalf("terminal SSE error missing; body=%q", body)
 	}
 }
 

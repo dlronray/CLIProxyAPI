@@ -3597,6 +3597,11 @@ func (m *Manager) shouldRetryAfterError(err error, attempt int, providers []stri
 	if isRequestInvalidError(err) {
 		return 0, false
 	}
+	if isQuotaExhaustedError(err) {
+		// Account-quota wall: deterministic until the five-hour window resets,
+		// so in-request bounded retries can never succeed. Fail over instead.
+		return 0, false
+	}
 	wait, found := m.closestCooldownWait(providers, model, attempt)
 	if found {
 		if wait > maxWait {
@@ -4232,6 +4237,33 @@ func isRequestScopedNotFoundResultError(err *Error) bool {
 // and all 422 responses as request-shape failures, where switching auths or
 // pooled upstream models will not help. Model-support errors are excluded so
 // routing can fall through to another auth or upstream.
+// quotaExhaustedPhrase is the Claude 429 body for account-quota exhaustion
+// ("This request would exceed your account's rate limit"), which is
+// deterministic until the account's five-hour usage window resets — retrying
+// it sooner always fails, unlike a transient "Rate limited" 429.
+const quotaExhaustedPhrase = "would exceed your account's rate limit"
+
+// quotaExhaustedCooldown is the fallback cooldown for a quota-exhausted 429
+// with no retry-after hint. Deliberately long: the wall only clears on the
+// five-hour window reset, so laddering up from quotaBackoffBase (1s) just
+// burns retries against a deterministic failure.
+const quotaExhaustedCooldown = 15 * time.Minute
+
+func isQuotaExhaustedMessage(message string) bool {
+	return strings.Contains(strings.ToLower(message), quotaExhaustedPhrase)
+}
+
+func isQuotaExhaustedResultError(err *Error) bool {
+	return err != nil && statusCodeFromResult(err) == http.StatusTooManyRequests && isQuotaExhaustedMessage(err.Message)
+}
+
+func isQuotaExhaustedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return statusCodeFromError(err) == http.StatusTooManyRequests && isQuotaExhaustedMessage(err.Error())
+}
+
 func isRequestInvalidError(err error) bool {
 	if err == nil {
 		return false
@@ -4331,9 +4363,16 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 		auth.Quota.Reason = "quota"
 		var next time.Time
 		if !disableCooling {
-			if retryAfter != nil {
+			switch {
+			case retryAfter != nil:
 				next = now.Add(*retryAfter)
-			} else {
+			case isQuotaExhaustedResultError(resultErr):
+				// Deterministic account-quota wall: skip the backoff ladder,
+				// cool long, and label distinctly so it is not read as transient.
+				auth.StatusMessage = "account quota exhausted (five-hour window)"
+				auth.Quota.Reason = "quota_exhausted"
+				next = now.Add(quotaExhaustedCooldown)
+			default:
 				next, auth.Quota.BackoffLevel = quotaCooldownAfterFailure(auth.Quota, now)
 			}
 		}
