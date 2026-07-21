@@ -46,6 +46,10 @@ import (
 )
 
 var fastEnabled atomic.Bool
+var fastModels atomic.Value // []string
+
+// defaultFastModels applies when the plugin config omits `models`.
+var defaultFastModels = []string{"gpt-5.5", "gpt-5.6-sol"}
 
 type envelope struct {
 	OK     bool            `json:"ok"`
@@ -63,7 +67,8 @@ type lifecycleRequest struct {
 }
 
 type pluginConfig struct {
-	Fast bool `yaml:"fast"`
+	Fast   bool     `yaml:"fast"`
+	Models []string `yaml:"models"`
 }
 
 type registration struct {
@@ -147,13 +152,18 @@ func configure(raw []byte) error {
 
 	cfg := pluginConfig{}
 	if len(req.ConfigYAML) > 0 {
-		fast, errDecodeFast := decodeFastConfig(req.ConfigYAML)
+		decoded, errDecodeFast := decodeFastConfig(req.ConfigYAML)
 		if errDecodeFast != nil {
 			return errDecodeFast
 		}
-		cfg.Fast = fast
+		cfg = decoded
 	}
 	fastEnabled.Store(cfg.Fast)
+	if len(cfg.Models) > 0 {
+		fastModels.Store(cfg.Models)
+	} else {
+		fastModels.Store(defaultFastModels)
+	}
 	return nil
 }
 
@@ -169,7 +179,7 @@ func pluginRegistration() registration {
 			ConfigFields: []pluginapi.ConfigField{{
 				Name:        "fast",
 				Type:        pluginapi.ConfigFieldTypeBoolean,
-				Description: "Sets Codex gpt-5.5 Responses requests to the priority service tier.",
+				Description: "Sets matching Codex Responses requests (default gpt-5.5, gpt-5.6-sol) to the priority service tier.",
 			}},
 		},
 		Capabilities: registrationCapability{
@@ -201,15 +211,24 @@ func shouldSetPriorityServiceTier(req pluginapi.RequestTransformRequest) bool {
 	if !strings.EqualFold(req.ToFormat, "codex") {
 		return false
 	}
-	return req.Model == "gpt-5.5"
+	models, _ := fastModels.Load().([]string)
+	if len(models) == 0 {
+		models = defaultFastModels
+	}
+	for _, m := range models {
+		if strings.EqualFold(req.Model, m) {
+			return true
+		}
+	}
+	return false
 }
 
-func decodeFastConfig(configYAML []byte) (bool, error) {
+func decodeFastConfig(configYAML []byte) (pluginConfig, error) {
 	var cfg pluginConfig
 	if errUnmarshal := yaml.Unmarshal(configYAML, &cfg); errUnmarshal != nil {
-		return false, errUnmarshal
+		return pluginConfig{}, errUnmarshal
 	}
-	return cfg.Fast, nil
+	return cfg, nil
 }
 
 func setPriorityServiceTier(body []byte) ([]byte, bool) {
